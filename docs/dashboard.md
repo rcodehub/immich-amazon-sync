@@ -34,6 +34,9 @@ entrypoint.sh
 | GET/POST | `/login` | none | Login form (only when a password is set) |
 | POST | `/logout` | login + CSRF | End the session |
 | GET | `/api/status` | login | JSON status (below). `?log=1&lines=N` adds the last N (≤1000) log lines |
+| POST | `/api/amazon-login/start` | login + CSRF | Starts an Amazon device login: returns `{"url", "marketplace", "expires_in"}`. The PKCE verifier and device serial stay in the server's memory (15 minutes) and never reach the browser |
+| POST | `/api/amazon-login/finish` | login + CSRF | `{"address": "<maplanding URL>"}`: registers the device, checks Amazon Photos, saves `amazon_device.json`. `200 {"device_name", "notes"}`, `400` bad address / not started / expired, `502` Amazon refused (a new start is needed) |
+| POST | `/api/amazon-login/remove` | login + CSRF | Removes the device from the Amazon account and deletes `amazon_device.json` |
 | POST | `/api/sync` | login + CSRF | Start a sync now; JSON or form body `{"dry_run": true}` for a dry run. `202` queued, `409` busy, `403` read-only or bad CSRF |
 | POST, PUT | `/api/trigger` | `Authorization: Bearer <WEBHOOK_SECRET>` | Webhook. Any body up to 256 KiB, ignored except for logging the Immich `trigger` name and asset ID. `202 {"status":"accepted","run_at":…}`, `401` bad token, `503` when `WEBHOOK_SECRET` is unset or shorter than 32 characters |
 | GET | `/metrics` | login | Prometheus text format, only with `METRICS=true` (else 404) |

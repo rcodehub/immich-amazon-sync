@@ -211,7 +211,9 @@ The cookies expire, sometimes after weeks, sometimes after a day or two: the bro
 
 Instead of copying cookies, the sync can register itself once as a device of your Amazon account, the way Amazon's mobile apps sign in (OAuth with PKCE). That yields a refresh token that stays valid until the device is removed from the account. At the start of every run the sync trades it for a fresh set of website cookies, so nothing has to be copied again.
 
-With the container running:
+**From the dashboard (easiest):** set `DASHBOARD_PASSWORD`, open the dashboard and click **Sign in to Amazon** in the *Amazon sign-in* card. Click **Open Amazon sign-in**, sign in (including the second factor), copy the address of the "page not found" page Amazon ends on (`https://www.amazon.<tld>/ap/maplanding?...`), paste it into the dialog and click **Finish sign-in**. The dashboard registers the device, checks access to Amazon Photos and saves it; the card then shows the device and offers **Sign in again** and **Remove device login**. Only `AP_TLD` needs to be set for this; the cookie variables can stay empty. Without `DASHBOARD_PASSWORD` the dashboard is read-only and the button is turned off.
+
+**From the console**, with the container running (Unraid: Docker tab → container icon → **Console**):
 
 ```bash
 docker exec -it immich-sync python3 /app/immich_sync.py amazon-login

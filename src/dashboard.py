@@ -9,8 +9,10 @@ process. Stdlib only. See docs/dashboard.md.
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import hmac
+import importlib
 import json
 import os
 import re
@@ -45,6 +47,9 @@ LOGIN_WINDOW = 300  # ... within this many seconds
 STOP_GRACE = 8  # seconds a sync gets to exit after SIGTERM (docker stop waits 10 s)
 LOG_FILE_NAME = "immich-sync.log"
 STATUS_FILE_NAME = "status.json"
+SYNC_MODULE = "immich_sync"  # its device-login steps power the "Sign in to Amazon" dialog
+LOGIN_TTL = 15 * 60  # a started Amazon sign-in can be finished for this long
+MAX_LOGIN_ADDRESS = 8192  # the pasted maplanding address
 COOKIE_NAME = "ias_session"
 
 EXIT_MEANINGS = {
@@ -170,6 +175,8 @@ class Config:
         self.debounce = int(debounce)
         self.metrics = _env_bool("METRICS", environ=self.environ)
         self.state_dir = Path(self._get("STATE_DIR", "/data"))
+        self.tld = (self._get("AP_TLD", "de") or "de").strip()
+        self.user_agent = self._get("AP_USER_AGENT") or None
         self.secrets = {v for v in (self._get(n) for n in SECRET_VARS) if v and len(v) >= 4}
         self.settings = []
         for name, default in SHOWN_SETTINGS:
@@ -444,6 +451,85 @@ def _fmt_bytes(n):
 # The app (state shared by all request handlers)
 
 
+class AmazonLogin:
+    """Device login from the browser: start → (user signs in at Amazon) → finish, or remove.
+
+    Uses the sync module's own steps, so the console command and this dialog behave the
+    same. The pending sign-in (PKCE verifier and device serial) stays in this process'
+    memory and is never sent to the browser; tokens and codes never leave the server.
+    """
+
+    def __init__(self, config):
+        self.config = config
+        self.pending = None
+        self.busy = threading.Lock()  # one start/finish/remove at a time
+        self._module = None
+
+    def module(self):
+        if self._module is None:
+            if str(APP_DIR) not in sys.path:
+                sys.path.insert(0, str(APP_DIR))
+            self._module = importlib.import_module(SYNC_MODULE)
+        return self._module
+
+    def device_file(self):
+        return self.config.state_dir / self.module().DEVICE_FILE_NAME
+
+    def status(self):
+        try:
+            info = dict(self.module().device_login_status(self.device_file()))
+        except Exception:  # noqa: BLE001 - status must never break the dashboard
+            info = {"active": False, "error": "unavailable"}
+        pending = self.pending
+        info["pending"] = bool(pending and pending["expires"] > time.time())
+        info["marketplace"] = info.get("tld") or self.config.tld
+        return {k: v for k, v in info.items() if k in (
+            "active", "valid", "device_name", "registered_at", "marketplace", "pending", "error")}
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """Run one step at a time; a second concurrent request gets LoginBusy (409)."""
+        if not self.busy.acquire(blocking=False):
+            raise LoginBusy()
+        try:
+            yield
+        finally:
+            self.busy.release()
+
+    def start(self):
+        with self._locked():
+            pending = self.module().start_device_login(self.config.tld)
+            pending["expires"] = time.time() + LOGIN_TTL
+            self.pending = pending
+            return {"url": pending["url"], "marketplace": pending["tld"], "expires_in": LOGIN_TTL}
+
+    def finish(self, address):
+        mod = self.module()
+        with self._locked():
+            pending = self.pending
+            if not pending or pending["expires"] < time.time():
+                self.pending = None
+                raise mod.DeviceLoginError("This sign-in expired or was not started. Start it again.")
+            user_agent = self.config.user_agent or mod.DEFAULT_USER_AGENT
+            try:
+                result = mod.finish_device_login(pending, address, self.device_file(), user_agent)
+            except mod.DeviceLoginError as e:
+                if e.amazon:  # the code is used up: a new sign-in is needed
+                    self.pending = None
+                raise
+            self.pending = None
+            return result
+
+    def remove(self):
+        with self._locked():
+            self.pending = None
+            return self.module().remove_device_login(self.device_file())
+
+
+class LoginBusy(Exception):
+    pass
+
+
 class Dashboard:
     def __init__(self, config, scheduler):
         self.config = config
@@ -455,6 +541,7 @@ class Dashboard:
         self.last_storage = {}
         self.lock = threading.Lock()
         self.static = self._index_static()
+        self.amazon_login = AmazonLogin(config)
 
     @property
     def auth_enabled(self):
@@ -576,6 +663,7 @@ class Dashboard:
             "webhook": {"enabled": bool(self.config.webhook_secret), "problem": self.config.webhook_problem,
                         "debounce_seconds": self.config.debounce},
             "metrics_enabled": self.config.metrics,
+            "amazon_login": self.amazon_login.status(),
             "recent_errors": errors,
         }
         if include_log:
@@ -868,7 +956,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             body = self.app.redact(self.app.metrics())
             return self._send(HTTPStatus.OK, body, "text/plain; version=0.0.4; charset=utf-8")
-        if path in ("/api/trigger", "/api/sync", "/logout"):
+        if path in ("/api/trigger", "/api/sync", "/logout") or path.startswith("/api/amazon-login/"):
             return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "use POST", {"Allow": "POST, PUT" if path == "/api/trigger" else "POST"})
         return self._error(HTTPStatus.NOT_FOUND, "not found")
 
@@ -890,6 +978,8 @@ class Handler(BaseHTTPRequestHandler):
     do_PATCH = do_DELETE
 
     def _post(self, path):
+        if path.startswith("/api/amazon-login/"):
+            return self._amazon_login(path.rsplit("/", 1)[1])
         body = self._read_body()
         if body is None:
             return
@@ -952,6 +1042,49 @@ class Handler(BaseHTTPRequestHandler):
         sid = self.app.new_session()
         cookie = f"{COOKIE_NAME}={sid}; Path=/; Max-Age={SESSION_TTL}; HttpOnly; SameSite=Strict"
         return self._redirect("/", {"Set-Cookie": cookie})
+
+    def _amazon_login(self, action):
+        """POST /api/amazon-login/{start,finish,remove}: needs the password and a CSRF token."""
+        body = self._read_body(MAX_LOGIN_ADDRESS + 1024)
+        if body is None:
+            return
+        if action not in ("start", "finish", "remove"):
+            return self._error(HTTPStatus.NOT_FOUND, "not found")
+        identity = self._require_auth()
+        if identity is None:
+            return
+        if not self.app.auth_enabled:
+            return self._error(HTTPStatus.FORBIDDEN, "read-only: set DASHBOARD_PASSWORD to sign in to Amazon here")
+        form = self._form(body)
+        if not self._check_csrf(identity, self.headers.get("X-CSRF-Token") or form.get("csrf")):
+            self._log(HTTPStatus.FORBIDDEN)
+            return self._error(HTTPStatus.FORBIDDEN, "invalid CSRF token")
+        login = self.app.amazon_login
+        try:
+            mod = login.module()
+        except Exception:  # noqa: BLE001
+            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "the sync module could not be loaded")
+        try:
+            if action == "start":
+                return self._json(HTTPStatus.OK, login.start())
+            if action == "finish":
+                address = form.get("address")
+                if not isinstance(address, str) or not address.strip() or len(address) > MAX_LOGIN_ADDRESS:
+                    return self._json(HTTPStatus.BAD_REQUEST, {"error": "Paste the complete address from the Amazon page."})
+                result = login.finish(address.strip())
+                print(f"dashboard: Amazon device login saved (device \"{result['device_name']}\")", flush=True)
+                return self._json(HTTPStatus.OK, self._scrub({"status": "ok", **result}))
+            ok, message = login.remove()
+            print("dashboard: Amazon device login removed", flush=True)
+            return self._json(HTTPStatus.OK, self._scrub({"status": "ok" if ok else "partial", "message": message}))
+        except LoginBusy:
+            return self._json(HTTPStatus.CONFLICT, {"error": "Another Amazon sign-in step is running. Try again in a moment."})
+        except mod.DeviceLoginError as e:
+            status = HTTPStatus.BAD_GATEWAY if e.amazon else HTTPStatus.BAD_REQUEST
+            return self._json(status, self._scrub({"error": str(e)}))
+        except Exception as e:  # noqa: BLE001 - never leak details or tracebacks
+            print(f"dashboard: Amazon sign-in failed ({type(e).__name__})", flush=True)
+            return self._json(HTTPStatus.BAD_GATEWAY, {"error": f"Amazon sign-in failed ({type(e).__name__}). See the container log."})
 
     def _trigger(self):
         secret = self.app.config.webhook_secret

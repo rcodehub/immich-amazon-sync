@@ -67,8 +67,43 @@ function setDisabled(uiButton, disabled) {
   uiButton.toggleAttribute("disabled", disabled);
 }
 
+// The sign-in buttons stay disabled until the dialog components have loaded,
+// so an early click never does nothing.
+let dialogsReady = false;
+Promise.all(["ui-dialog", "ui-dialog-close", "ui-alert-dialog", "ui-alert-dialog-close"]
+  .map((tag) => customElements.whenDefined(tag))).then(() => {
+  dialogsReady = true;
+  if (lastStatus) renderAmazonLogin(lastStatus);
+});
+
+function renderAmazonLogin(s) {
+  const info = s.amazon_login || {};
+  const rows = [];
+  if (info.active && info.valid !== false) {
+    rows.push(["Signed in with", "Device login"]);
+    if (info.device_name) rows.push(["Device", info.device_name]);
+    if (info.registered_at) rows.push(["Since", fmtTime(info.registered_at)]);
+  } else if (info.active) {
+    rows.push(["Signed in with", "Device login (file unreadable)"]);
+  } else {
+    rows.push(["Signed in with", "Browser cookies"]);
+  }
+  if (info.marketplace) rows.push(["Marketplace", `amazon.${info.marketplace}`]);
+  setFacts($("amazon-facts"), rows);
+  const hint = !s.actions_enabled
+    ? "Set DASHBOARD_PASSWORD to sign in to Amazon from here."
+    : info.active
+      ? "Cookies are fetched fresh before every run. Sign in again to replace this device."
+      : "Browser cookies expire after days or weeks. Sign in once to stop copying them.";
+  $("amazon-hint").textContent = hint;
+  $("login-trigger-button").textContent = info.active ? "Sign in again" : "Sign in to Amazon";
+  setDisabled($("login-trigger"), !s.actions_enabled || !dialogsReady);
+  $("remove-trigger").hidden = !(info.active && s.actions_enabled && dialogsReady);
+}
+
 function render(s) {
   $("conn-error").hidden = true;
+  renderAmazonLogin(s);
   const actions = s.actions_enabled;
   $("readonly-note").hidden = actions;
   $("logout-form").hidden = s.auth !== "password";
@@ -219,6 +254,115 @@ async function startSync(dryRun) {
   } catch (e) {
     notify("Could not start", "The dashboard server did not answer.", "error");
   }
+  refresh();
+}
+
+async function postJSON(url, data) {
+  const res = await fetch(url, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+    body: JSON.stringify(data || {}),
+  });
+  const body = await res.json().catch(() => ({}));
+  return { res, body };
+}
+
+// Amazon sign-in dialog
+const loginField = $("login-field");
+const loginAddress = $("login-address");
+const loginLink = $("login-link");
+let loginError = null;
+
+function showLoginError(message) {
+  if (!loginError) {
+    loginError = document.createElement("ui-field-error");
+    loginError.setAttribute("match", "true");
+  }
+  loginError.textContent = message;
+  loginField.append(loginError);
+  loginField.invalid = true;
+}
+
+function clearLoginError() {
+  if (loginError) loginError.remove();
+  loginField.invalid = undefined;
+}
+
+function setLoginLink(url, label) {
+  if (url) {
+    loginLink.href = url;
+    loginLink.removeAttribute("aria-disabled");
+  } else {
+    loginLink.href = "#";
+    loginLink.setAttribute("aria-disabled", "true");
+  }
+  loginLink.textContent = label;
+}
+
+async function startAmazonLogin() {
+  clearLoginError();
+  loginAddress.value = "";
+  $("login-market").textContent = "";
+  setLoginLink(null, "Preparing sign-in…");
+  try {
+    const { res, body } = await postJSON("/api/amazon-login/start");
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    setLoginLink(body.url, "Open Amazon sign-in ↗");
+    $("login-market").textContent = `amazon.${body.marketplace}`;
+  } catch (e) {
+    setLoginLink(null, "Could not prepare the sign-in");
+    showLoginError(e.message);
+  }
+}
+
+Promise.all(["ui-dialog", "ui-dialog-close"].map((tag) => customElements.whenDefined(tag))).then(() => {
+  $("login-dialog").addEventListener("openchange", (event) => {
+    if (event.detail.value === true) startAmazonLogin();
+  });
+  loginAddress.addEventListener("input", clearLoginError);
+  // `action` on the Close part: waitUntil keeps the dialog open while the request runs,
+  // and a rejected promise keeps it open (with the error shown in the field).
+  $("login-finish").addEventListener("action", (event) => event.detail.waitUntil(finishAmazonLogin()));
+});
+
+async function finishAmazonLogin() {
+  const address = loginAddress.value.trim();
+  if (!address) {
+    showLoginError("Paste the address of the Amazon page first.");
+    throw new Error("empty");
+  }
+  clearLoginError();
+  let result;
+  try {
+    result = await postJSON("/api/amazon-login/finish", { address });
+  } catch (e) {
+    showLoginError("The dashboard server did not answer.");
+    throw e;
+  }
+  const { res, body } = result;
+  if (!res.ok) {
+    showLoginError(body.error || `HTTP ${res.status}`);
+    if (res.status === 502 || /expired|not started/i.test(body.error || "")) startAmazonLogin();
+    throw new Error(body.error || "failed");
+  }
+  notify("Signed in to Amazon", `Device “${body.device_name}” saved. The next run uses it.`, "success");
+  for (const note of body.notes || []) notify("Previous device", note, "info");
+  refresh();
+}
+
+Promise.all(["ui-alert-dialog", "ui-alert-dialog-close"].map((tag) => customElements.whenDefined(tag))).then(() => {
+  $("remove-confirm").addEventListener("action", (event) => event.detail.waitUntil(removeAmazonLogin()));
+});
+
+async function removeAmazonLogin() {
+  const { res, body } = await postJSON("/api/amazon-login/remove");
+  if (!res.ok) {
+    notify("Could not remove the device login", body.error || `HTTP ${res.status}`, "error");
+    throw new Error(body.error || "failed");
+  }
+  notify(body.status === "ok" ? "Device login removed" : "Device login removed here", body.message,
+    body.status === "ok" ? "success" : "warning");
   refresh();
 }
 

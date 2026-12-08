@@ -87,6 +87,71 @@
       <dl class="facts" id="storage"><dt>Usage</dt><dd>Not reported yet</dd></dl>
       <p class="muted small">As reported by Amazon at the end of the last run.</p>
     </section>
+
+    <section class="card" aria-labelledby="amazon-title">
+      <h2 id="amazon-title">Amazon sign-in</h2>
+      <dl class="facts" id="amazon-facts"><dt>Signed in with</dt><dd>–</dd></dl>
+      <p class="muted small" id="amazon-hint"></p>
+      <div class="card-actions">
+        <ui-dialog id="login-dialog">
+          <ui-dialog-trigger id="login-trigger" disabled>
+            <button type="button" data-variant="solid" id="login-trigger-button">Sign in to Amazon</button>
+          </ui-dialog-trigger>
+          <ui-dialog-backdrop hidden></ui-dialog-backdrop>
+          <ui-dialog-content hidden class="login-dialog">
+            <ui-dialog-title>Sign in to Amazon</ui-dialog-title>
+            <ui-dialog-description>
+              Register this container once as a device of your Amazon account. It then gets fresh
+              cookies before every run, so they never need copying again.
+            </ui-dialog-description>
+            <ol class="login-steps">
+              <li>
+                <p>Open the Amazon sign-in page and sign in, including the second factor if asked.</p>
+                <p class="login-link-row">
+                  <a id="login-link" class="link-button" href="#" target="_blank" rel="noopener noreferrer" aria-disabled="true">Preparing sign-in…</a>
+                  <span class="muted small" id="login-market"></span>
+                </p>
+              </li>
+              <li>
+                <p>Amazon then shows a <strong>“page not found”</strong> error at <code>amazon.…/ap/maplanding?…</code>.
+                  That is expected: copy the complete address from that tab’s address bar.</p>
+              </li>
+              <li>
+                <ui-field id="login-field" name="address">
+                  <ui-field-label>Paste the address here</ui-field-label>
+                  <ui-input>
+                    <input id="login-address" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://www.amazon.com/ap/maplanding?…">
+                  </ui-input>
+                  <ui-field-description>The code in it is valid for a few minutes. It is sent only to this container.</ui-field-description>
+                </ui-field>
+              </li>
+            </ol>
+            <div class="dialog-buttons">
+              <ui-dialog-close><button type="button">Cancel</button></ui-dialog-close>
+              <ui-dialog-close id="login-finish" action><button type="button" data-variant="solid">Finish sign-in</button></ui-dialog-close>
+            </div>
+          </ui-dialog-content>
+        </ui-dialog>
+
+        <ui-alert-dialog id="logout-dialog">
+          <ui-alert-dialog-trigger id="remove-trigger" hidden>
+            <button type="button">Remove device login</button>
+          </ui-alert-dialog-trigger>
+          <ui-alert-dialog-backdrop hidden></ui-alert-dialog-backdrop>
+          <ui-alert-dialog-content hidden>
+            <ui-alert-dialog-title>Remove the device login?</ui-alert-dialog-title>
+            <ui-alert-dialog-description>
+              The device is removed from your Amazon account and its token is deleted here. The sync then
+              needs the cookie settings again (or a new sign-in).
+            </ui-alert-dialog-description>
+            <div class="dialog-buttons">
+              <ui-alert-dialog-close><button type="button">Cancel</button></ui-alert-dialog-close>
+              <ui-alert-dialog-close id="remove-confirm" value="confirm" action><button type="button" data-variant="destructive">Remove</button></ui-alert-dialog-close>
+            </div>
+          </ui-alert-dialog-content>
+        </ui-alert-dialog>
+      </div>
+    </section>
   </div>
 
   <ui-tabs default-value="errors" id="tabs">
