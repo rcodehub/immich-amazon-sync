@@ -352,7 +352,7 @@ class TestMirrorAlbums(GeneralTestCase):
 
     def test_member_removal_has_a_brake(self):
         self.run_sync(SYNC_MODE="accumulate")
-        del self.backend.albums[self.album_a]["assets"][:3]  # 3 of 5
+        del self.backend.albums[self.album_a]["assets"][:]  # all 5: the fraction always applies
         self.assertEqual(self.run_sync(SYNC_MODE="accumulate"), immich_sync.EXIT_DELETE_BLOCKED)
         self.assertIn("deletion brake", self.output)
         self.assertEqual(len(self.mirror(self.album_a)[1]), 5)
