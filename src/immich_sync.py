@@ -1527,45 +1527,56 @@ def _redact(text: str) -> str:
     return text
 
 
-def amazon_login() -> int:
-    """Interactive: sign in once in a browser, register the device, save the refresh token."""
-    global AMAZON_DRIVE_URL, AP_HEADERS
-    try:
-        tld = region_settings(_env("AP_TLD", "de"))["tld"]
-        _device_marketplace(tld)
-        device_file = Path(_env("STATE_DIR", "/data")) / DEVICE_FILE_NAME
-        user_agent = _env("AP_USER_AGENT", DEFAULT_USER_AGENT)
-    except ConfigError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return EXIT_ERROR
+class DeviceLoginError(Exception):
+    """A device login step failed; the message is safe to show (no secrets).
 
+    `amazon` is True when Amazon refused (exit code 3), False for bad input or config.
+    """
+
+    def __init__(self, message: str, amazon: bool = False):
+        super().__init__(message)
+        self.amazon = amazon
+
+
+def start_device_login(tld_setting: str | None) -> dict:
+    """Step 1: a fresh serial and PKCE verifier, and the Amazon sign-in address.
+
+    The returned dict holds the verifier: keep it server-side until finish.
+    """
+    try:
+        tld = region_settings(tld_setting or "de")["tld"]
+        _device_marketplace(tld)
+    except ConfigError as e:
+        raise DeviceLoginError(str(e)) from None
     serial = uuid.uuid4().hex.upper()
     code_verifier = _b64url(os.urandom(32))
-    print(
-        "Amazon device login\n\n"
-        "1. Open this address in a browser (a private window is fine) and sign in with the\n"
-        "   Amazon account of the Echo Show, including the second factor if asked:\n\n"
-        f"{device_login_url(tld, serial, code_verifier)}\n\n"
-        f"2. Amazon then shows an error page (\"page not found\") at https://www.amazon.{tld}/ap/maplanding?...\n"
-        "   That is expected. Copy the complete address from the address bar.\n"
-        "3. Paste it below and press Enter. The input stays hidden. The code in it is valid for a few minutes.\n"
-    )
-    try:
-        pasted = getpass.getpass("Address after sign-in: ")
-        code = parse_authorization_code(pasted, tld)
-    except (ValueError, EOFError, KeyboardInterrupt) as e:
-        print(f"\nAborted: {e or 'no input'}", file=sys.stderr)
-        return EXIT_ERROR
-    _SECRETS.add(code)
+    return {"tld": tld, "serial": serial, "code_verifier": code_verifier,
+            "url": device_login_url(tld, serial, code_verifier)}
 
+
+def finish_device_login(pending: dict, pasted: str, device_file: Path, user_agent: str) -> dict:
+    """Step 2: register the device with the code from the pasted address and save it.
+
+    Checks access to Amazon Photos before saving; if that fails the device is
+    removed from the account again and nothing is saved. Replaces (and
+    deregisters) an older device login. Returns {"device_name", "notes": [..]}.
+    Raises DeviceLoginError with a message that contains no secrets.
+    """
+    global AMAZON_DRIVE_URL, AP_HEADERS
+    tld = pending["tld"]
     try:
-        registration = register_device(tld, code, code_verifier, serial)
+        code = parse_authorization_code(pasted, tld)
+    except ValueError as e:
+        message = str(e) or "that is not the address Amazon showed after sign-in"
+        raise DeviceLoginError(message[:1].upper() + message[1:]) from None
+    _SECRETS.add(code)
+    try:
+        registration = register_device(tld, code, pending["code_verifier"], pending["serial"])
     except AmazonError as e:
-        print(f"Registration failed (HTTP {e.code}): {_redact(e.body)}", file=sys.stderr)
-        return EXIT_AUTH
+        raise DeviceLoginError(f"Registration failed (HTTP {e.code}): {_redact(e.body)}", amazon=True) from None
     refresh_token = registration["refresh_token"]
+    _SECRETS.add(refresh_token)
     name = registration["device_name"] or "Audible for iPhone"
-    print(f"Registered as device \"{name}\". Checking access to Amazon Photos...")
 
     region = region_settings(tld)
     base_cookies = {k: v for k, v in registration["cookies"].items()
@@ -1576,14 +1587,14 @@ def amazon_login() -> int:
         AP_HEADERS = {"User-Agent": user_agent, **device_session_headers(cookies, tld)}
         get_root_id()
     except (AmazonError, KeyError, IndexError, TypeError, ValueError) as e:
-        print(f"Amazon Photos did not accept the new session: {_redact(str(e))}", file=sys.stderr)
+        message = f"Amazon Photos did not accept the new session: {_redact(str(e))}."
         try:
             deregister_device(tld, refresh_token)
-            print("The device was removed from the account again. Nothing was saved.", file=sys.stderr)
+            message += " The device was removed from the account again. Nothing was saved."
         except AmazonError as e2:
-            print(f"Could not remove the device ({_redact(str(e2))}). Remove \"{name}\" under "
-                  "Manage Content and Devices → Devices. Nothing was saved.", file=sys.stderr)
-        return EXIT_AUTH
+            message += (f" Could not remove the device ({_redact(str(e2))}): remove \"{name}\" under "
+                        "Manage Content and Devices → Devices. Nothing was saved.")
+        raise DeviceLoginError(message, amazon=True) from None
 
     previous = None
     if device_file.exists():
@@ -1594,23 +1605,94 @@ def amazon_login() -> int:
     save_device(device_file, {
         "version": 1,
         "tld": tld,
-        "device_serial": serial,
+        "device_serial": pending["serial"],
         "device_name": name,
         "registered_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         "refresh_token": refresh_token,
         "base_cookies": base_cookies,
     })
-    print(f"Saved to {device_file}. From the next run on the sync signs in with it; the cookie "
-          "secrets (AP_SESSION_ID, AP_UBID_VALUE, AP_AT_VALUE) are no longer used.")
+    notes = []
     if previous and previous["refresh_token"] != refresh_token and previous["tld"] == tld:
+        old = previous.get("device_name") or "?"
         try:
             deregister_device(tld, previous["refresh_token"])
-            print(f"Removed the previous device \"{previous.get('device_name') or '?'}\" from the account.")
+            notes.append(f"Removed the previous device \"{old}\" from the account.")
         except AmazonError:
-            print(f"The previous device \"{previous.get('device_name') or '?'}\" could not be removed "
-                  "(probably gone already). If it is still listed under Manage Content and Devices "
-                  "→ Devices, remove it there.")
-    print("Start a run now with: docker restart immich-sync")
+            notes.append(f"The previous device \"{old}\" could not be removed (probably gone already). "
+                         "If it is still listed under Manage Content and Devices → Devices, remove it there.")
+    return {"device_name": name, "notes": notes}
+
+
+def remove_device_login(device_file: Path) -> tuple[bool, str]:
+    """Remove the device from the Amazon account and delete the device file.
+
+    Returns (removed_from_account, message). The file is deleted either way.
+    """
+    if not device_file.exists():
+        return True, "There is no device login."
+    try:
+        device = load_device(device_file)
+    except ConfigError as e:
+        raise DeviceLoginError(str(e)) from None
+    name = device.get("device_name") or "Audible for iPhone"
+    try:
+        deregister_device(device["tld"], device["refresh_token"])
+        ok, message = True, f"Removed device \"{name}\" from the Amazon account."
+    except AmazonError as e:
+        ok, message = False, (f"Could not remove the device ({_redact(str(e))}). Remove \"{name}\" under "
+                              "Manage Content and Devices → Devices.")
+    device_file.unlink()
+    return ok, message + " The sync uses the cookie settings again."
+
+
+def device_login_status(device_file: Path) -> dict:
+    """What the dashboard shows: whether a device login exists, its name and date (no secrets)."""
+    if not device_file.exists():
+        return {"active": False}
+    try:
+        device = load_device(device_file)
+    except ConfigError:
+        return {"active": True, "valid": False}
+    return {"active": True, "valid": True, "device_name": device.get("device_name") or "",
+            "registered_at": device.get("registered_at") or "", "tld": device.get("tld") or ""}
+
+
+def amazon_login() -> int:
+    """Interactive: sign in once in a browser, register the device, save the refresh token."""
+    try:
+        pending = start_device_login(_env("AP_TLD", "de"))
+        device_file = Path(_env("STATE_DIR", "/data")) / DEVICE_FILE_NAME
+        user_agent = _env("AP_USER_AGENT", DEFAULT_USER_AGENT)
+    except (ConfigError, DeviceLoginError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    tld = pending["tld"]
+    print(
+        "Amazon device login\n\n"
+        "1. Open this address in a browser (a private window is fine) and sign in with the\n"
+        "   Amazon account to back up to, including the second factor if asked:\n\n"
+        f"{pending['url']}\n\n"
+        f"2. Amazon then shows an error page (\"page not found\") at https://www.amazon.{tld}/ap/maplanding?...\n"
+        "   That is expected. Copy the complete address from the address bar.\n"
+        "3. Paste it below and press Enter. The input stays hidden. The code in it is valid for a few minutes.\n"
+        "   (Easier: the dashboard's \"Sign in to Amazon\" button does the same in the browser.)\n"
+    )
+    try:
+        pasted = getpass.getpass("Address after sign-in: ")
+    except (EOFError, KeyboardInterrupt) as e:
+        print(f"\nAborted: {e or 'no input'}", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        result = finish_device_login(pending, pasted, device_file, user_agent)
+    except DeviceLoginError as e:
+        print(str(e), file=sys.stderr)
+        return EXIT_AUTH if e.amazon else EXIT_ERROR
+    print(f"Registered as device \"{result['device_name']}\" and checked access to Amazon Photos.")
+    print(f"Saved to {device_file}. From the next run on the sync signs in with it; the cookie "
+          "secrets (AP_SESSION_ID, AP_UBID_VALUE, AP_AT_VALUE) are no longer used.")
+    for note in result["notes"]:
+        print(note)
+    print("Start a run now with: docker restart immich-sync (or the Sync now button)")
     return EXIT_OK
 
 
@@ -1621,22 +1703,12 @@ def amazon_logout() -> int:
         if not device_file.exists():
             print(f"No device login ({device_file} does not exist).")
             return EXIT_OK
-        device = load_device(device_file)
-    except ConfigError as e:
+        ok, message = remove_device_login(device_file)
+    except (ConfigError, DeviceLoginError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_ERROR
-    name = device.get("device_name") or "Audible for iPhone"
-    code = EXIT_OK
-    try:
-        deregister_device(device["tld"], device["refresh_token"])
-        print(f"Removed device \"{name}\" from the Amazon account.")
-    except AmazonError as e:
-        print(f"Could not remove the device ({_redact(str(e))}). Remove \"{name}\" under "
-              "Manage Content and Devices → Devices.", file=sys.stderr)
-        code = EXIT_AUTH
-    device_file.unlink()
-    print(f"Deleted {device_file}. The sync uses the cookie secrets again.")
-    return code
+    print(message, file=sys.stdout if ok else sys.stderr)
+    return EXIT_OK if ok else EXIT_AUTH
 
 
 # Immich API

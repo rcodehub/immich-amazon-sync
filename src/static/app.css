@@ -209,3 +209,20 @@ main {
   .log-area { height: 20rem; }
   .footer { justify-content: space-between; }
 }
+
+/* Amazon sign-in card and dialog */
+.card-actions { display: flex; flex-wrap: wrap; gap: calc(var(--ui-spacing) * 2); margin-top: calc(var(--ui-spacing) * 3); }
+.login-dialog { width: min(36rem, calc(100vw - 2rem)); }
+.login-steps { margin: calc(var(--ui-spacing) * 4) 0; padding-left: 1.25rem; display: grid; gap: calc(var(--ui-spacing) * 4); }
+.login-steps p { margin: 0 0 calc(var(--ui-spacing) * 2); }
+.login-link-row { display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--ui-spacing) * 2); }
+.link-button {
+  display: inline-flex; align-items: center;
+  padding: calc(var(--ui-spacing) * 1.5) calc(var(--ui-spacing) * 3);
+  border: 1px solid var(--ui-border); border-radius: var(--ui-radius);
+  color: var(--ui-foreground); text-decoration: none; font-weight: 500;
+}
+.link-button:hover { background: var(--ui-muted); }
+.link-button:focus-visible { outline: 2px solid var(--ui-ring-border); outline-offset: 2px; }
+.link-button[aria-disabled="true"] { color: var(--ui-muted-foreground); pointer-events: none; }
+.dialog-buttons { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: calc(var(--ui-spacing) * 2); }
