@@ -395,7 +395,7 @@ Things to know:
 | `PRUNE_MAX_COUNT` | Total tracked assets allowed when using `max_count` / `both` | - |
 | `PRUNE_KEEP_RECENT_DAYS` | Retention window for `keep_recent` / `both` | - |
 | `DRY_RUN` | Log the plan only; write nothing to Amazon or the state file | `false` |
-| `MAX_DELETE_FRACTION` | Deletion brake: maximum share of tracked assets deleted per run | `0.2` |
+| `MAX_DELETE_FRACTION` | Deletion brake: maximum share of tracked assets deleted per run (checked once more than 10 would be deleted, or when every tracked asset would be) | `0.2` |
 | `MAX_DELETE_COUNT` | Deletion brake: maximum number of assets deleted per run | `50` |
 | `SYNC_TYPES` | `IMAGE` or `IMAGE,VIDEO` | `IMAGE` |
 | `MAX_FILE_MB` | Larger files are skipped (logged, retried next run) | `200` |
@@ -436,11 +436,11 @@ In mirror mode, removals happen when **all** of the following are true. Accumula
 - Every Immich query succeeded.
 - For every album, the number of assets found by the search equals `assetCount` from `GET /api/albums/{id}`.
 - With `IMMICH_LIBRARY=true`: the number of your assets found by the library search equals the total of `GET /api/assets/statistics` for `timeline` and `archive` (not trashed).
-- The run deletes at most `MAX_DELETE_COUNT` assets and at most `MAX_DELETE_FRACTION` of the assets tracked before the run (photos uploaded in the same run don't count).
+- The run deletes at most `MAX_DELETE_COUNT` assets and at most `MAX_DELETE_FRACTION` of the assets tracked before the run (photos uploaded in the same run don't count). The fraction is only checked once more than 10 assets would be deleted, so removing a few photos from a small album always goes through, except when it would remove **every** tracked asset.
 
 Otherwise nothing is deleted, an error is logged and the exit code is 2. An empty or broken Immich response therefore never causes a mass deletion.
 
-With small albums the fraction limit trips quickly (for example, removing 1 of 4 photos is 25%). To deliberately delete more, raise `MAX_DELETE_FRACTION` / `MAX_DELETE_COUNT` for one run. Ideally do a dry run first.
+To deliberately delete more than the limits allow, raise `MAX_DELETE_FRACTION` / `MAX_DELETE_COUNT` for one run. Ideally do a dry run first.
 
 Changing `SYNC_TYPES` does not delete anything: only assets that left all Immich albums are removed.
 

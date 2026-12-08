@@ -637,17 +637,17 @@ class TestAccumulatePruning(SyncTestCase):
         self.assertEqual(self.backend.trashed, {old_node})
 
     def test_accumulate_prune_is_still_protected_by_deletion_brake(self):
-        ids = [aid(i) for i in range(1, 11)]
+        ids = [aid(i) for i in range(1, 41)]
         album = self.backend.add_album("Echo", ids)
         self.assertEqual(self.run_sync(), immich_sync.EXIT_OK)
-        self.backend.albums[album]["assets"] = self.backend.albums[album]["assets"][3:]
+        self.backend.albums[album]["assets"] = self.backend.albums[album]["assets"][12:]
 
         self.assertEqual(
             self.run_sync(SYNC_MODE="accumulate", PRUNE_MODE="max_count",
-                          PRUNE_MAX_COUNT="7"),
+                          PRUNE_MAX_COUNT="28"),
             immich_sync.EXIT_DELETE_BLOCKED,
         )
-        self.assertEqual(len(self.state()["synced"]), 10)
+        self.assertEqual(len(self.state()["synced"]), 40)
         self.assertEqual(self.backend.trashed, set())
         self.assertIn("Deletion brake", self.output)
 
@@ -711,11 +711,32 @@ class TestDeletionSafety(SyncTestCase):
         self.assertIn("assetCount=10", self.output)
         self.assert_nothing_deleted()
 
+    def grow_to_40(self):
+        """Track 40 photos, so more than DELETE_FRACTION_MIN_COUNT deletions are possible."""
+        self.backend.albums[self.album]["assets"] += [Backend.make_asset(aid(200 + i)) for i in range(30)]
+        self.assertEqual(self.run_sync(), immich_sync.EXIT_OK)
+        self.before = self.state()
+        self.backend.calls.clear()
+
     def test_deletion_brake_fraction(self):
-        del self.backend.albums[self.album]["assets"][:3]  # 30% > 20%
+        self.grow_to_40()
+        del self.backend.albums[self.album]["assets"][:12]  # 12 of 40 = 30% > 20%
         self.assertEqual(self.run_sync(), immich_sync.EXIT_DELETE_BLOCKED)
         self.assertIn("Deletion brake", self.output)
         self.assert_nothing_deleted()
+
+    def test_few_deletions_ignore_the_fraction(self):
+        del self.backend.albums[self.album]["assets"][:3]  # 3 of 10 = 30%, but only 3 files
+        self.assertEqual(self.run_sync(), immich_sync.EXIT_OK, self.output)
+        self.assertEqual(len(self.backend.trashed), 3)
+
+    def test_single_deletion_in_tiny_album(self):
+        self.backend.albums[self.album]["assets"] = self.backend.albums[self.album]["assets"][:2]
+        self.run_sync(MAX_DELETE_FRACTION="1")
+        del self.backend.albums[self.album]["assets"][0]  # 1 of 2 = 50%
+        self.backend.calls.clear()
+        self.assertEqual(self.run_sync(), immich_sync.EXIT_OK, self.output)
+        self.assertEqual(len(self.state()["synced"]), 1)
 
     def test_deletion_brake_count(self):
         del self.backend.albums[self.album]["assets"][:2]
@@ -745,17 +766,19 @@ class TestDeletionSafety(SyncTestCase):
         self.assert_nothing_deleted()
 
     def test_new_uploads_do_not_dilute_the_brake(self):
-        # 3 of 10 tracked leave (30%) while 20 new photos arrive: 3/30 would pass 20%
-        del self.backend.albums[self.album]["assets"][:3]
-        self.backend.albums[self.album]["assets"] += [Backend.make_asset(aid(100 + i)) for i in range(20)]
+        # 12 of 40 tracked leave (30%) while 60 new photos arrive: 12/100 would pass 20%
+        self.grow_to_40()
+        del self.backend.albums[self.album]["assets"][:12]
+        self.backend.albums[self.album]["assets"] += [Backend.make_asset(aid(500 + i)) for i in range(60)]
         self.assertEqual(self.run_sync(), immich_sync.EXIT_DELETE_BLOCKED)
-        self.assertIn("3 of 10 tracked", self.output)
+        self.assertIn("12 of 40 tracked", self.output)
         self.assertEqual(self.backend.trashed, set())
 
     def test_brake_can_be_lifted_explicitly(self):
-        del self.backend.albums[self.album]["assets"][:3]
+        self.grow_to_40()
+        del self.backend.albums[self.album]["assets"][:12]
         self.assertEqual(self.run_sync(MAX_DELETE_FRACTION="0.5"), immich_sync.EXIT_OK)
-        self.assertEqual(len(self.backend.trashed), 3)
+        self.assertEqual(len(self.backend.trashed), 12)
 
 
 class TestStreamingUploadOverSocket(unittest.TestCase):

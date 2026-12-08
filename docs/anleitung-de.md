@@ -412,7 +412,7 @@ Neue Fotos erscheinen auf dem Echo, nachdem der nächste Sync gelaufen ist und d
   - `SYNC_MODE=mirror` stellt das frühere Verhalten wieder her: Fotos, die aus allen Immich-Quellalben verschwinden, werden beim nächsten Lauf aus dem Amazon-Album entfernt und standardmäßig in den Papierkorb verschoben.
   - `AP_DELETE_MODE=album_only` entfernt nur aus dem Echo-Show-Album, nicht in den Papierkorb. Fotos, die schon vorher in Amazon Photos lagen (z. B. aus der Handy-Sicherung), werden nie in den Papierkorb verschoben.
   - Fotos, die schon vor dem ersten Sync im Amazon-Album waren, fasst das Tool nicht an. Die einmal von Hand entfernen.
-- **Löschbremse:** Würden in einem Lauf mehr als 20 % oder mehr als 50 der Fotos gelöscht, löscht das Tool gar nichts und meldet `Deletion brake` (Exit-Code 2). Bei kleinen Alben passiert das schnell: 1 von 4 Fotos sind schon 25 %. Wenn das Absicht war, einmalig mit höherer Grenze laufen lassen:
+- **Löschbremse:** Würden in einem Lauf mehr als 50 Fotos gelöscht, oder mehr als 10 Fotos und zugleich mehr als 20 %, löscht das Tool gar nichts und meldet `Deletion brake` (Exit-Code 2). Einzelne Fotos aus kleinen Alben werden also normal gelöscht; nur wenn **alle** Fotos auf einmal verschwinden würden, greift die 20-%-Grenze immer. Wenn das Absicht war, einmalig mit höherer Grenze laufen lassen:
   ```bash
   docker compose run --rm -e RUN_ONCE=true -e MAX_DELETE_FRACTION=1 immich-sync
   ```
