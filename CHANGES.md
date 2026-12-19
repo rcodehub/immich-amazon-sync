@@ -66,9 +66,19 @@ setup works without changes.
 - **Unraid template** (`unraid/immich-amazon-sync.xml`) with every option, the dashboard link and the `99:100` user.
 - **Time zone data** in the image for the upload window.
 
+### Fixes from real-world use
+
+These came up while running the folder-only spin-off [Folder-Amazon-Sync](https://github.com/rcodehub/folder-amazon-sync) against a real Amazon account; its Amazon code is the same, so they are carried over here.
+
+- **A busy Amazon slows the run down** instead of failing it: on HTTP 429/5xx every request waits (5 s, 10 s, 20 s … up to 5 minutes, or what `Retry-After` asks), requests are spaced out for a while afterwards, the dashboard says "Amazon is busy", and after 20 minutes of only busy answers the run stops cleanly. Before, each request retried after 1, 2 and 4 seconds and the run went on at full speed, so many photos failed.
+- **Albums in the Amazon trash are never used.** Amazon's search can still list a trashed album as available for a while (for example after deleting albums on the website), so photos could be added to an album nobody sees. Every candidate album is now read on its own first.
+- **Another Amazon app's album is not a sign-in error.** An album made by Alexa, a Fire TV or Kindle answers HTTP 403 `APP_ID_DOES_NOT_HAVE_ACCESS`; that ended the run as "device login expired". Such an album is now skipped and a new one is made.
+- **No "/" in album names.** Amazon refuses "/" and "\\" in names (HTTP 400 "invalid node name"), so an Immich album like "Ski 2024/25" could not be mirrored. They become "-" (`AP_ALBUM_NAME` too).
+- **A few deletions in small libraries** get through the deletion brake (the fraction limit only applies from 11 deletions on), and **Sign in to Amazon** works from the dashboard.
+
 ### Internals
 - State file version 4, migrated automatically from older versions without re-uploading anything.
-- Test suite grown from 1 smoke test file to 239 tests, covering every feature and its safety rules.
+- Test suite grown from 1 smoke test file to 262 tests, covering every feature and its safety rules.
 
 ## Not included
 
@@ -80,4 +90,5 @@ setup works without changes.
 ## Not yet verified
 
 All of this is tested with simulated Immich and Amazon servers, and the image is built in CI.
-It has not yet been run against a real Immich server or Amazon account. Start with `DRY_RUN=true`.
+The Amazon side shares its code with Folder-Amazon-Sync, which runs against a real Amazon account;
+the Immich side has not yet been run against a real Immich server. Start with `DRY_RUN=true`.

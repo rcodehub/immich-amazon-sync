@@ -4,12 +4,12 @@ import base64
 import hashlib
 import io
 import json
+import re
 import os
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
@@ -80,10 +80,6 @@ class FeatureTestCase(SyncTestCase):
         super().setUp()
         self.backend = FeatureBackend()
         self.sleeps = []
-
-    def run_sync(self, **env):
-        with patch("immich_sync.time.sleep", self.sleeps.append):
-            return super().run_sync(**env)
 
 
 class TestFilters(FeatureTestCase):
@@ -279,7 +275,8 @@ class TestRetries(FeatureTestCase):
         self.backend.add_album("Echo", [aid(1)])
         self.backend.fail_next = [(lambda m, u: m == "GET" and "isRoot" in u, 503, {"Retry-After": "7"})]
         self.assertEqual(self.run_sync(), immich_sync.EXIT_OK)
-        self.assertEqual(self.sleeps, [7.0])
+        self.assertGreaterEqual(sum(self.sleeps), 7.0)  # Amazon's Retry-After, then requests spaced out
+        self.assertIn("Amazon is busy (HTTP 503); waiting 7s, then retry 1/3", self.output)
 
     def test_album_patch_is_retried_with_backoff(self):
         self.backend.add_album("Echo", [aid(1)])
@@ -288,14 +285,15 @@ class TestRetries(FeatureTestCase):
             (lambda m, u: m == "PATCH" and u.endswith("/children"), 500, None),
         ]
         self.assertEqual(self.run_sync(), immich_sync.EXIT_OK)
-        self.assertEqual(self.sleeps, [1.0, 2.0])
+        waits = [int(w) for w in re.findall(r"waiting (\d+)s, then retry", self.output)]
+        self.assertEqual(len(waits), 2)
+        self.assertLess(waits[0], waits[1])  # longer each time (about 5 s, then 10 s)
         self.assertEqual(self.state()["pending_album_add"], [])
 
     def test_upload_is_never_retried(self):
         self.backend.add_album("Echo", [aid(1)])
         self.backend.fail_next = [(lambda m, u: m == "POST" and "content" in u, 503, None)]
         self.assertEqual(self.run_sync(), immich_sync.EXIT_ERROR)
-        self.assertEqual(self.sleeps, [])
         uploads = [c for c in self.backend.calls if c[0] == "POST" and "content" in c[1]]
         self.assertEqual(len(uploads), 1)
 
@@ -303,7 +301,7 @@ class TestRetries(FeatureTestCase):
         self.backend.add_album("Echo", [aid(1)])
         self.backend.fail_next = [(lambda m, u: m == "GET" and "isRoot" in u, 503, None)]
         self.assertEqual(self.run_sync(AMAZON_MAX_RETRIES="0"), immich_sync.EXIT_ERROR)
-        self.assertEqual(self.sleeps, [])
+        self.assertNotIn("then retry", self.output)
 
 
 class TestUsage(FeatureTestCase):

@@ -616,9 +616,14 @@ class Dashboard:
 
         progress = None
         phase = None
+        amazon_busy = None
         if running and file_pid == current["pid"] and file_status.get("state") == "running":
             progress = file_status.get("progress")
             phase = file_status.get("phase")
+            busy = file_status.get("amazon_busy")
+            if isinstance(busy, dict) and all(isinstance(busy.get(k), int) for k in ("code", "wait")) \
+                    and isinstance(busy.get("since"), str):
+                amazon_busy = {"code": busy["code"], "wait": busy["wait"], "since": busy["since"][:40]}
 
         last_run = None
         if last is not None:
@@ -648,6 +653,7 @@ class Dashboard:
             "current_run": None if not running else {
                 "started_at": _iso(current["started"]), "trigger": current["reason"],
                 "dry_run": current["dry_run"], "phase": phase, "progress": _clean_progress(progress),
+                "amazon_busy": amazon_busy,  # Amazon answered "busy": the run waits {code, wait (s), since}
             },
             "last_run": last_run,
             "next_run_at": _iso(snap["next_run"]),

@@ -72,7 +72,7 @@ All of these are off unless you set them, so an existing setup behaves exactly a
 - **All albums**: `IMMICH_ALBUMS=*` syncs every album the API key can read.
 - **Read originals from disk** instead of downloading them from Immich, which helps when both run on the same server (e.g. Unraid). Mount Immich's upload folder read-only and map Immich's path to it: `DIRECT_ROOTS=/data=/immich` (Immich path `=` path in this container; separate several with commas). Every file is checked against Immich's SHA-1 checksum. Anything missing, unreadable or different is downloaded through the API instead; a symlink that points outside the mount is refused. The mounted files are never changed.
 - **Upload window**: `TRANSFER_WINDOW=23:00-06:00` only starts uploads inside that daily window (it may cross midnight), in `TRANSFER_TIMEZONE` (falls back to `TZ`, then UTC). Outside the window, new photos are deferred to a later run; album updates and deletions still happen.
-- **Retries**: Amazon reads and album/trash updates are retried on HTTP 429/5xx with exponential backoff (honouring `Retry-After`, at most 60 s per wait), up to `AMAZON_MAX_RETRIES` times (default 3). Uploads and album creation are never repeated automatically.
+- **Retries and a busy Amazon**: when Amazon answers "busy" (HTTP 429/5xx) the whole run waits, longer each time (5 s, 10 s, 20 s … up to 5 minutes, or what `Retry-After` asks), then goes on more slowly for a while; the dashboard says "Amazon is busy". Reads and album/trash updates are retried up to `AMAZON_MAX_RETRIES` times (default 3); uploads and album creation are never repeated automatically. After 20 minutes of only busy answers the run stops, keeping everything done so far, and the next run carries on.
 - **Storage usage**: every run ends with a log line showing how much Amazon reports as used for photos and videos.
 
 ## Backup features
@@ -407,7 +407,7 @@ Things to know:
 | `DIRECT_ROOTS` | `immich_path=local_path[,…]`: read originals from a read-only mount | - |
 | `TRANSFER_WINDOW` | Daily upload window, e.g. `23:00-06:00` | always |
 | `TRANSFER_TIMEZONE` | IANA time zone for the window | `TZ`, else `UTC` |
-| `AMAZON_MAX_RETRIES` | Retries for Amazon reads and album/trash updates (0–10) | `3` |
+| `AMAZON_MAX_RETRIES` | Retries per Amazon read or album/trash update when Amazon is busy (0–10); the whole run also waits and slows down | `3` |
 | `HEALTHCHECK_URL` | `GET` after every fully successful run (never logged) | - |
 | `SYNC_INTERVAL_HOURS` | Hours between runs | `6` |
 | `RUN_ONCE` | Run a single sync and exit (container entrypoint) | `false` |

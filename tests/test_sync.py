@@ -59,6 +59,8 @@ class Backend:
         self.trashed = set()
         self.trash_rejects = set()  # nodes for which PATCH /trash fails with 400
         self.gzip_children = False  # answer PATCH .../children gzip-compressed, as amazon.de does
+        self.stale_album_search = None  # "AVAILABLE" or "-": album search ignores the trash (lag)
+        self.no_access = set()  # nodes of another Amazon app: 403 APP_ID_DOES_NOT_HAVE_ACCESS
         self.calls = []  # (method, url, body)
         self._n = 0
         self.lock = threading.RLock()  # UPLOAD_WORKERS > 1 calls in from several threads
@@ -163,10 +165,18 @@ class Backend:
             filters = unquote(query["filters"][0])
             if filters == "isRoot:true":
                 return FakeResponse({"count": 1, "data": [self.nodes["root"]]})
-            if filters == "kind:VISUAL_COLLECTION":
+            if filters.startswith("kind:VISUAL_COLLECTION"):
                 found = [n for n in self.nodes.values() if n["kind"] == "VISUAL_COLLECTION"]
+                if self.stale_album_search:  # Amazon's search lags behind a trash
+                    found = [{**n, "status": self.stale_album_search} if self.stale_album_search != "-" else
+                             {k: v for k, v in n.items() if k != "status"} for n in found]
+                if "status:(AVAILABLE*)" in filters:
+                    found = [n for n in found if n.get("status", "AVAILABLE") == "AVAILABLE"]
                 return FakeResponse({"count": len(found), "data": found})
             return FakeResponse({"count": 0, "data": []})
+        if path.startswith("nodes/") and path.split("/")[1] in self.no_access:
+            raise HTTPError(url, 403, "Forbidden", {}, io.BytesIO(
+                b'{"code":"APP_ID_DOES_NOT_HAVE_ACCESS","message":"App does not have access to this node"}'))
         if method == "GET" and path.startswith("nodes/"):
             node = self.nodes.get(path.split("/")[1])
             if not node:
@@ -174,6 +184,9 @@ class Backend:
             return FakeResponse(node)
         if method == "POST" and path == "nodes":
             assert body["kind"] == "VISUAL_COLLECTION"
+            if "/" in body["name"] or "\\" in body["name"]:  # like Amazon: HTTP 400 invalid node name
+                raise HTTPError(url, 400, "bad", {}, io.BytesIO(
+                    json.dumps({"message": f"{body['name']} is an invalid node name."}).encode()))
             node = {"id": f"album{len(self.album_children) + 1}", "name": body["name"],
                     "kind": "VISUAL_COLLECTION", "status": "AVAILABLE"}
             self.nodes[node["id"]] = node
@@ -219,9 +232,19 @@ class SyncTestCase(unittest.TestCase):
         immich_sync._teardown_logging()
         self.tmp.cleanup()
 
+    clock = 1000.0  # what the sync's busy governor sees as time (moved on by its sleeps)
+
+    def _fake_sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.clock += seconds
+
     def run_sync(self, **env):
+        if not hasattr(self, "sleeps"):
+            self.sleeps = []
         with patch.dict(os.environ, {**self.env, **env}, clear=True), \
                 patch("immich_sync.urlopen", self.backend), \
+                patch("immich_sync.time.sleep", self._fake_sleep), \
+                patch("immich_sync._clock", lambda: self.clock), \
                 patch("sys.stdout", new_callable=io.StringIO) as out, \
                 patch("sys.stderr", new_callable=io.StringIO) as err:
             code = immich_sync.main()

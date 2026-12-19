@@ -40,6 +40,7 @@ import math
 import mimetypes
 import os
 import posixpath
+import random
 import re
 import stat
 import zlib
@@ -101,7 +102,9 @@ RAW_EXTENSIONS = frozenset({
 # Amazon calls that are safe to repeat (reads, and set-style PATCHes on album
 # children / trash) are retried on these statuses with exponential backoff.
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-RETRY_MAX_DELAY = 60.0
+RETRY_MAX_DELAY = 300.0  # longest single wait while Amazon is busy
+BUSY_GIVE_UP_SECONDS = 20 * 60  # Amazon busy this long without a single answer: stop the run
+NO_ACCESS_CODE = "APP_ID_DOES_NOT_HAVE_ACCESS"
 PRUNE_MODES = ("none", "max_count", "keep_recent", "both")
 
 EXIT_OK = 0
@@ -188,6 +191,23 @@ class AmazonError(Exception):
         self.code = code
         self.body = body
         super().__init__(f"HTTP {code}: {body[:200]}")
+
+
+class AmazonNoAccess(AmazonError):
+    """403 APP_ID_DOES_NOT_HAVE_ACCESS: the item belongs to another Amazon app (for example an
+    album made by Alexa, a Fire TV, Kindle or a family vault) that Amazon Photos' web app may
+    not open. The sign-in is fine; only that item is skipped."""
+
+    def __init__(self, code: int, body: str = ""):
+        super().__init__(code, body)
+        self.args = (f"HTTP {code}: Amazon doesn't let Amazon Photos open this item "
+                     "(it belongs to another Amazon app)",)
+
+
+class AmazonUnavailable(BaseException):
+    """Amazon kept answering "busy" (HTTP 429/5xx) for BUSY_GIVE_UP_SECONDS. A BaseException
+    so that the per-asset error handling doesn't swallow it: the run stops (everything done so
+    far is kept) and the next run carries on."""
 
 
 class AmazonAuthError(AmazonError):
@@ -412,9 +432,9 @@ def _configure() -> None:
 
     # In library or album-mirror mode a single target album is optional (files only)
     if LIBRARY_MODE or MIRROR_ALBUMS:
-        AP_ALBUM_NAME = (_env("AP_ALBUM_NAME") or "").strip()
+        AP_ALBUM_NAME = amazon_album_name(_env("AP_ALBUM_NAME") or "")
     else:
-        AP_ALBUM_NAME = _require_env("AP_ALBUM_NAME").strip()
+        AP_ALBUM_NAME = amazon_album_name(_require_env("AP_ALBUM_NAME"))
     AP_PARENT_FOLDER = (_env("AP_PARENT_FOLDER") or "").strip()
     if AP_PARENT_FOLDER and (
             "/" in AP_PARENT_FOLDER or "\\" in AP_PARENT_FOLDER or AP_PARENT_FOLDER in (".", "..")
@@ -894,29 +914,104 @@ def _retry_after(e: HTTPError) -> float | None:
         return None
 
 
+_clock = time.monotonic  # the busy governor's clock (tests drive it)
+
+
+class _Busy:
+    """When Amazon answers "busy" (HTTP 429 or 5xx) the whole run slows down, not just the one
+    request: every request waits until Amazon's cool-down is over, the waits grow while it
+    stays busy (5 s, 10 s, 20 s … up to 5 minutes, or what Amazon's Retry-After asks), requests
+    are spaced out for a while afterwards, and after BUSY_GIVE_UP_SECONDS without a single
+    answer the run stops cleanly (AmazonUnavailable)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        self.level = 0          # how busy: 0 = fine
+        self.until = 0.0        # no request before this (monotonic)
+        self.since = None       # first "busy" answer of this stretch (monotonic)
+        self.calm = 0           # answers in a row since the last "busy"
+        self.last = 0.0         # time of the last request (for spacing)
+        self.shown = False
+
+    def before(self) -> None:
+        while True:
+            with self.lock:
+                now = _clock()
+                gap = 0.5 * self.level  # space requests out while Amazon recovers
+                wait = max(self.until - now, self.last + gap - now if self.level else 0.0)
+                if wait <= 0:
+                    self.last = now
+                    return
+            time.sleep(min(wait, 5.0))
+
+    def busy(self, code: int, retry_after: float | None) -> float:
+        with self.lock:
+            now = _clock()
+            if self.since is None:
+                self.since = now
+            if now - self.since >= BUSY_GIVE_UP_SECONDS:
+                raise AmazonUnavailable()
+            self.level = min(self.level + 1, 8)
+            self.calm = 0
+            if retry_after is not None:  # Amazon said how long
+                delay = min(RETRY_MAX_DELAY, retry_after)
+            else:  # 5 s, 10 s, 20 s … spread a little so parallel uploads don't return together
+                delay = min(RETRY_MAX_DELAY, 5.0 * 2 ** (self.level - 1)) * random.uniform(0.85, 1.15)
+            self.until = max(self.until, now + delay)
+            self.shown = True
+        status_update(force=True, amazon_busy={"code": code, "wait": round(delay), "since": _now_iso()})
+        return delay
+
+    def ok(self) -> None:
+        if not self.level and not self.shown:
+            return
+        with self.lock:
+            self.since = None
+            self.calm += 1
+            if self.calm >= 25 and self.level:  # calm again: space requests less and less
+                self.level -= 1
+                self.calm = 0
+            clear, self.shown = self.shown, False
+        if clear:  # the dashboard's "Amazon is busy" notice goes; the slower pace stays a while
+            status_update(force=True, amazon_busy=None)
+
+
+BUSY = _Busy()
+
+
 def _amazon_call(url: str, *, data=None, method: str | None = None,
                  headers: dict | None = None, timeout: int = 30) -> bytes:
     # Only requests that are safe to repeat are retried: reads, and PATCHes that
     # add/remove a set of members. Uploads and album creation are never repeated
-    # here (a lost reply may hide a write that already happened).
+    # here (a lost reply may hide a write that already happened). A "busy" answer
+    # slows the whole run down either way (see _Busy).
     repeatable = method in (None, "GET") or (method == "PATCH" and isinstance(data, bytes))
     attempt = 0
     while True:
+        BUSY.before()
         try:
-            return _request(url, headers={**AP_HEADERS, **(headers or {})},
-                            data=data, method=method, timeout=timeout)
+            raw = _request(url, headers={**AP_HEADERS, **(headers or {})},
+                           data=data, method=method, timeout=timeout)
+            BUSY.ok()
+            return raw
         except HTTPError as e:
             body = _error_body(e)
+            if e.code == 403 and NO_ACCESS_CODE in body:
+                raise AmazonNoAccess(e.code, body) from None  # another Amazon app's item, not the sign-in
             if e.code in (401, 403) or 300 <= e.code < 400:
                 # 3xx: Amazon sends expired sessions to the sign-in page
                 raise AmazonAuthError(e.code, body) from None
-            if not (repeatable and e.code in RETRY_STATUSES and attempt < AMAZON_MAX_RETRIES):
-                raise AmazonError(e.code, body) from None
-            delay = _retry_after(e)
-            delay = min(RETRY_MAX_DELAY, delay if delay is not None else 2.0 ** attempt)
-            attempt += 1
-            log.warning(f"Amazon answered HTTP {e.code}; retry {attempt}/{AMAZON_MAX_RETRIES} in {delay:g}s")
-            time.sleep(delay)
+            if e.code in RETRY_STATUSES:
+                delay = BUSY.busy(e.code, _retry_after(e))  # the whole run waits
+                if repeatable and attempt < AMAZON_MAX_RETRIES:
+                    attempt += 1
+                    log.warning(f"Amazon is busy (HTTP {e.code}); waiting {delay:.0f}s, then retry "
+                                f"{attempt}/{AMAZON_MAX_RETRIES}")
+                    continue
+            raise AmazonError(e.code, body) from None
 
 
 def ap_get(path: str, extra_params: str = "") -> dict:
@@ -982,11 +1077,25 @@ def find_or_create_album(name: str, known_id: str | None, exclude: set | frozens
             return known_id
         log.info(f"Stored album node {known_id} is gone or renamed - looking up '{name}'")
 
-    matches = [
-        n for n in list_nodes("kind:VISUAL_COLLECTION")
+    candidates = [
+        n for n in list_nodes("kind:VISUAL_COLLECTION AND status:(AVAILABLE*)")
         if n.get("name") == name and n.get("status", "AVAILABLE") == "AVAILABLE"
         and n.get("id") not in exclude
     ]
+    # Amazon's search lags behind: an album moved to the trash a moment ago can still be listed
+    # as available (or without a status), and photos added to it would never be seen. Each
+    # candidate is read on its own; an album of another Amazon app (Alexa, Fire TV …) is skipped.
+    matches = []
+    for n in candidates:
+        try:
+            node = get_node(n["id"])
+        except AmazonNoAccess:
+            log.info(f"Album '{name}' ({n['id']}) belongs to another Amazon app - not used")
+            continue
+        if _available(node, "VISUAL_COLLECTION") and node.get("name") == name:
+            matches.append({**n, **node})
+        else:
+            log.info(f"Album '{name}' ({n['id']}) is in the trash or gone - not used")
     if matches:
         matches.sort(key=lambda n: n.get("createdDate", ""))
         if len(matches) > 1:
@@ -2556,9 +2665,14 @@ def transfer(state: dict, jobs: list[dict], parent_id: str | None) -> dict:
     return totals
 
 
+def amazon_album_name(name: str) -> str:
+    """Amazon refuses "/" and "\\" in names (HTTP 400 "… is an invalid node name")."""
+    return name.replace("/", "-").replace("\\", "-").strip()
+
+
 def _mirror_album_name(immich_name: str, immich_album_id: str) -> str:
-    name = "".join(ch for ch in f"{MIRROR_ALBUM_PREFIX}{immich_name}" if ch.isprintable()).strip()
-    return name[:200] or f"Immich album {immich_album_id[:8]}"
+    name = "".join(ch for ch in f"{MIRROR_ALBUM_PREFIX}{immich_name}" if ch.isprintable())
+    return amazon_album_name(name)[:200] or f"Immich album {immich_album_id[:8]}"
 
 
 def _forget_gone_nodes(state: dict, gone: set) -> None:
@@ -2797,9 +2911,14 @@ def retire_companions(state: dict, asset_ids: list[str]) -> tuple[list[str], int
     return [a for a in asset_ids if a not in blocked], errors
 
 
+_ACTIVE_STATE: dict | None = None  # the running sync's state (saved if Amazon stays unavailable)
+
+
 def run() -> int:
+    global _ACTIVE_STATE
     log.info("Starting Immich → Amazon Photos sync" + (" [DRY RUN]" if DRY_RUN else ""))
     state = load_state()
+    _ACTIVE_STATE = state
 
     log.info(f"Immich server version {check_immich_version()}")
     target_albums, immich_complete = _resolve_albums()
@@ -3045,8 +3164,19 @@ def main(argv: list[str] | tuple = ()) -> int:
     status_update(force=True, state="running", phase="starting", pid=os.getpid(),
                   started_at=_now_iso(), dry_run=DRY_RUN, sync_mode=SYNC_MODE)
     code = EXIT_ERROR
+    BUSY.reset()
     try:
         code = run()
+    except AmazonUnavailable:
+        if _ACTIVE_STATE is not None and not DRY_RUN:
+            try:
+                save_state(_ACTIVE_STATE)
+            except Exception as e:  # noqa: BLE001
+                log.error(f"Could not save the state: {e}")
+        log.error(f"Amazon kept answering \"busy\" for {BUSY_GIVE_UP_SECONDS // 60} minutes, so this run stopped. "
+                  "Everything done so far is kept; the next run carries on. If it keeps happening, Amazon may be "
+                  "having trouble (or limiting this account for a while): try again later.")
+        code = EXIT_ERROR
     except AmazonAuthError as e:
         if AUTH_MODE == "device":
             log.error(

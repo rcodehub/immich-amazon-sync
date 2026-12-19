@@ -136,6 +136,12 @@ function render(s) {
       $("progress-label").textContent = run.phase === "finishing" ? "Finishing…" : "Checking Immich and Amazon…";
       $("progress-detail").textContent = run.dry_run ? "Dry run: nothing is uploaded or deleted." : "";
     }
+    const amazonBusy = run.amazon_busy;
+    if (amazonBusy) {  // Amazon answered "busy": the whole run waits, then goes on more slowly
+      const left = Math.round((Date.parse(amazonBusy.since) + amazonBusy.wait * 1000 - Date.parse(s.server_time)) / 1000);
+      $("progress-detail").textContent = `Amazon is busy (HTTP ${amazonBusy.code}): `
+        + (left > 1 ? `trying again in ${left} s` : "trying again…") + ". The run slows down; nothing is lost.";
+    }
   }
 
   // last run
